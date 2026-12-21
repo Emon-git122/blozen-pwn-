@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#1db954" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" href="./icons/icon-192.png" />
+  <title>Bolzer PWN</title>
+  <style>
+    :root { --bg:#0b0f14; --card:#141c26; --accent:#1db954; --text:#f3f7fb; --muted:#95a3b5; }
+    * { box-sizing:border-box; font-family:system-ui,-apple-system,sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--text); padding:16px 16px 120px; }
+    h1 { margin:0; font-size:22px; }
+    .sub { color:var(--muted); font-size:13px; margin:4px 0 14px; }
+    .row { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+    input, button, label.btn { border-radius:10px; padding:10px 12px; font-size:14px; }
+    input { flex:1; min-width:150px; background:var(--card); color:var(--text); border:1px solid #263344; }
+    button, label.btn { background:var(--accent); color:#06120a; font-weight:700; border:none; cursor:pointer; }
+    button.ghost { background:var(--card); color:var(--text); border:1px solid #263344; }
+    .list { display:flex; flex-direction:column; gap:8px; }
+    .item { display:flex; justify-content:space-between; align-items:center; gap:10px; background:var(--card); padding:12px; border-radius:12px; }
+    .item small { color:var(--muted); display:block; }
+    .player { position:fixed; left:0; right:0; bottom:0; background:#0f1620; border-top:1px solid #233041; padding:12px 16px; }
+    .now { font-size:14px; font-weight:700; margin-bottom:8px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .ctrl { display:flex; gap:8px; align-items:center; }
+  </style>
+</head>
+<body>
+  <h1>Bolzer PWN</h1>
+  <div class="sub" id="status">রেডি • লোকাল অফলাইন + ক্লাউড লিংক প্লেয়ার</div>
+
+  <div class="row">
+    <label class="btn ghost">
+      লোকাল গান যুক্ত করুন
+      <input id="fileInput" type="file" accept="audio/*" multiple hidden />
+    </label>
+    <input id="searchInput" type="search" placeholder="গান বা আর্টিস্ট খুঁজুন..." />
+  </div>
+
+  <div class="row">
+    <input id="streamTitle" type="text" placeholder="অনলাইন গানের নাম" />
+    <input id="streamUrl" type="url" placeholder="ক্লাউড .mp3/.ogg লিংক" />
+    <button id="addStreamBtn" type="button">যোগ করুন</button>
+  </div>
+
+  <div class="list" id="list"></div>
+
+  <div class="player">
+    <div class="now" id="nowPlaying">কোনো গান চালু নেই</div>
+    <div class="ctrl">
+      <button id="prevBtn" class="ghost" type="button">Prev</button>
+      <button id="playBtn" type="button">Play</button>
+      <button id="nextBtn" class="ghost" type="button">Next</button>
+      <input id="seekBar" type="range" min="0" max="100" value="0" step="0.1" />
+    </div>
+  </div>
+
+  <audio id="audio" preload="metadata"></audio>
+
+  <script>
+    const DB_NAME = "bolzer_pwn_db";
+    const STORE = "tracks";
+    const audio = document.getElementById("audio");
+    const listEl = document.getElementById("list");
+    const nowEl = document.getElementById("nowPlaying");
+    const seekBar = document.getElementById("seekBar");
+    const statusEl = document.getElementById("status");
+
+    let tracks = [];
+    let currentIdx = -1;
+    let blobUrl = null;
+
+    function openDB() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(STORE)) {
+            db.createObjectStore(STORE, { keyPath: "id" });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function saveLocalTrack(track) {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, "readwrite");
+        tx.objectStore(STORE).put(track);
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    async function getLocalTracks() {
+      const db = await openDB();
+      return new Promise((resolve) => {
+        const tx = db.transaction(STORE, "readonly");
+        const req = tx.objectStore(STORE).getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => resolve([]);
+      });
+    }
+
+    async function loadAll() {
+      let catalog = [];
+      try {
+        const r = await fetch("./tracks.json", { cache: "no-store" });
+        if (r.ok) catalog = await r.json();
+      } catch (_) {}
+
+      const customLinks = JSON.parse(localStorage.getItem("bolzer_links") || "[]");
+      const localFiles = await getLocalTracks();
+
+      const validCatalog = (Array.isArray(catalog) ? catalog : [])
+        .filter((t) => t && t.url)
+        .map((t) => ({ ...t, source: "online" }));
+
+      tracks = [
+        ...localFiles.map((t) => ({ ...t, source: "local" })),
+        ...customLinks.map((t) => ({ ...t, source: "online" })),
+        ...validCatalog
+      ];
+      renderList();
+    }
+
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    }
+
+    function renderList() {
+      const q = document.getElementById("searchInput").value.trim().toLowerCase();
+      const filtered = tracks.filter(
+        (t) =>
+          (t.title || "").toLowerCase().includes(q) ||
+          (t.artist || "").toLowerCase().includes(q)
+      );
+
+      if (!filtered.length) {
+        listEl.innerHTML = `<div class="item"><div>লোকাল গান ইম্পোর্ট করুন অথবা ক্লাউড অডিও লিংক যোগ করুন।</div></div>`;
+        return;
+      }
+
+      listEl.innerHTML = filtered
+        .map((t) => {
+          const i = tracks.indexOf(t);
+          return `
+            <div class="item">
+              <div>
+                <strong>${esc(t.title || "Untitled")}</strong>
+                <small>${esc(t.artist || "Unknown")} • ${t.source === "local" ? "Offline Local" : "Online Cloud"}</small>
+              </div>
+              <button type="button" onclick="playTrack(${i})">Play</button>
+            </div>
+          `;
+        })
+        .join("");
+    }
+
+    async function playTrack(i) {
+      if (i < 0 || i >= tracks.length) return;
+      currentIdx = i;
+      const t = tracks[i];
+
+      if (blobUrl) {
+        URL.revokeObjectURL(blobUrl);
+        blobUrl = null;
+      }
+
+      if (t.source === "local" && t.blob) {
+        blobUrl = URL.createObjectURL(t.blob);
+        audio.src = blobUrl;
+      } else {
+        audio.src = t.url;
+      }
+
+      try {
+        await audio.play();
+        nowEl.textContent = `${t.title} — ${t.artist || "Unknown"}`;
+        document.getElementById("playBtn").textContent = "Pause";
+        setupMediaSession(t);
+      } catch (_) {
+        statusEl.textContent = "প্লে করা যায়নি: লিংক বা ফাইল চেক করুন।";
+      }
+    }
+
+    function setupMediaSession(t) {
+      if (!("mediaSession" in navigator)) return;
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: t.title || "Bolzer PWN",
+        artist: t.artist || "Bolzer PWN",
+        album: "Bolzer PWN",
+        artwork: [
+          { src: "./icons/icon-192.png", sizes: "192x192", type: "image/png" },
+          { src: "./icons/icon-512.png", sizes: "512x512", type: "image/png" }
+        ]
+      });
+      navigator.mediaSession.setActionHandler("play", () => audio.play());
+      navigator.mediaSession.setActionHandler("pause", () => audio.pause());
+      navigator.mediaSession.setActionHandler("previoustrack", () => playTrack((currentIdx - 1 + tracks.length) % tracks.length));
+      navigator.mediaSession.setActionHandler("nexttrack", () => playTrack((currentIdx + 1) % tracks.length));
+    }
+
+    document.getElementById("fileInput").addEventListener("change", async (e) => {
+      const files = Array.from(e.target.files || []);
+      for (const f of files) {
+        await saveLocalTrack({
+          id: "local-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
+          title: f.name.replace(/\.[^/.]+$/, ""),
+          artist: "Offline Import",
+          blob: f
+        });
+      }
+      await loadAll();
+      if (tracks.length && currentIdx === -1) playTrack(0);
+    });
+
+    document.getElementById("addStreamBtn").addEventListener("click", async () => {
+      const url = document.getElementById("streamUrl").value.trim();
+      const title = document.getElementById("streamTitle").value.trim() || "Cloud Track";
+      if (!url) return;
+      const arr = JSON.parse(localStorage.getItem("bolzer_links") || "[]");
+      arr.push({ id: "cloud-" + Date.now(), title, artist: "Cloud Link", url });
+      localStorage.setItem("bolzer_links", JSON.stringify(arr));
+      document.getElementById("streamUrl").value = "";
+      document.getElementById("streamTitle").value = "";
+      await loadAll();
+    });
+
+    document.getElementById("playBtn").addEventListener("click", () => {
+      if (!audio.src && tracks.length) return playTrack(0);
+      if (audio.paused) {
+        audio.play();
+        document.getElementById("playBtn").textContent = "Pause";
+      } else {
+        audio.pause();
+        document.getElementById("playBtn").textContent = "Play";
+      }
+    });
+
+    document.getElementById("prevBtn").addEventListener("click", () => {
+      if (tracks.length) playTrack((currentIdx - 1 + tracks.length) % tracks.length);
+    });
+
+    document.getElementById("nextBtn").addEventListener("click", () => {
+      if (tracks.length) playTrack((currentIdx + 1) % tracks.length);
+    });
+
+    audio.addEventListener("timeupdate", () => {
+      if (audio.duration) seekBar.value = (audio.currentTime / audio.duration) * 100;
+    });
+
+    seekBar.addEventListener("input", () => {
+      if (audio.duration) audio.currentTime = (seekBar.value / 100) * audio.duration;
+    });
+
+    audio.addEventListener("ended", () => {
+      if (tracks.length) playTrack((currentIdx + 1) % tracks.length);
+    });
+
+    document.getElementById("searchInput").addEventListener("input", renderList);
+
+    window.addEventListener("online", () => (statusEl.textContent = "অনলাইন সক্রিয় • ক্লাউড ও লোকাল উভয়ই চলবে"));
+    window.addEventListener("offline", () => (statusEl.textContent = "অফলাইন মোড • লোকাল গান চলবে"));
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("./sw.js").catch(() => {});
+    }
+
+    loadAll();
+  </script>
+</body>
+</html>
